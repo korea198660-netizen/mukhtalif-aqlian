@@ -2004,12 +2004,14 @@
         });
 
         // ---------- Generative background music (WebAudio, no audio files) ----------
-        // Soft plucked oud-like notes on a hijaz scale over a warm low pad.
+        // Grand, epic arrangement: cinematic frame-drum heartbeat, sweeping
+        // string pads, a fast oud arpeggio on the hijaz scale with echo, and
+        // occasional high qanun sparkle — swelling dynamically every cycle.
         var musicBtn = document.getElementById('music-toggle');
         var musicLabel = musicBtn.querySelector('.music-label');
-        var actx = null, master = null, delaySend = null;
+        var actx = null, master = null, swell = null, delaySend = null, noiseBuf = null;
         var schedTimer = null, nextStepTime = 0, step = 0, bar = 0;
-        var playing = false, noteIdx = 4;
+        var playing = false;
 
         // Hijaz on D: D Eb F# G A Bb C (semitone offsets, extended upward)
         var SCALE = [0, 1, 4, 5, 7, 8, 10, 12, 13, 16, 17, 19];
@@ -2017,114 +2019,318 @@
         function scaleFreq(i) {
           return BASE * Math.pow(2, SCALE[i] / 12);
         }
-        // Warm pad chords (Hz): Dm — B♭ — Gm — A
+        // Wide string voicings (Hz): D — B♭ — Gm — A (hijaz cadence)
         var CHORDS = [
-          [73.42, 110.0, 146.83],
-          [58.27, 116.54, 174.61],
-          [98.0, 146.83, 196.0],
-          [55.0, 110.0, 164.81]
+          [73.42, 110.0, 146.83, 185.0, 220.0],
+          [58.27, 87.31, 116.54, 146.83, 174.61],
+          [98.0, 146.83, 196.0, 233.08, 293.66],
+          [55.0, 82.41, 110.0, 138.59, 164.81, 220.0]
         ];
-        var STEP_DUR = 60 / 66 / 2; // eighth notes at a slow 66 bpm
+        var BASS_ROOTS = [73.42, 58.27, 98.0, 55.0];
+        // Oud arpeggio contours per bar of the 4-bar cycle (-1 = rest).
+        // Each cycle climbs higher and peaks in the last bar, then resolves.
+        var ARP = [
+          [0, -1, 2, 4, 5, 4, 2, -1, 0, 2, 4, 5, 7, 5, 4, 2],
+          [4, -1, 5, 7, 8, 7, 5, 4, 5, 7, 8, 9, 8, 7, 5, 4],
+          [7, 5, 4, 2, 4, 5, 7, -1, 5, 4, 2, 1, 2, 4, 5, 7],
+          [4, 5, 7, 8, 9, 8, 7, 5, 7, 8, 9, 10, 11, 10, 9, 7]
+        ];
+        var STEP_DUR = 60 / 96 / 4; // sixteenth notes at a driving 96 bpm
         var STEPS_PER_BAR = 16;
+        var BARS_PER_CYCLE = 4;
 
         function buildGraph() {
           actx = new (window.AudioContext || window.webkitAudioContext)();
           master = actx.createGain();
           master.gain.value = 0;
+          // Firmer glue compression so the bigger arrangement stays grand
+          // and full without clipping.
           var comp = actx.createDynamicsCompressor();
-          comp.threshold.value = -24;
-          comp.ratio.value = 4;
+          comp.threshold.value = -20;
+          comp.knee.value = 18;
+          comp.ratio.value = 6;
+          comp.attack.value = 0.003;
+          comp.release.value = 0.25;
           master.connect(comp);
           comp.connect(actx.destination);
 
-          // Gentle echo for space, like a quiet hall
+          // Dynamic swell bus: every layer feeds it, and its gain rises
+          // across each 4-bar cycle to a climax, then breathes back down.
+          swell = actx.createGain();
+          swell.gain.value = 0.85;
+          swell.connect(master);
+
+          // Shared white-noise buffer for drum skins, shaker and cymbal wash
+          noiseBuf = actx.createBuffer(1, actx.sampleRate, actx.sampleRate);
+          var data = noiseBuf.getChannelData(0);
+          for (var i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+
+          // Dotted-eighth echo for space, like a vast hall
           delaySend = actx.createGain();
           delaySend.gain.value = 1;
           var delay = actx.createDelay(1);
           delay.delayTime.value = STEP_DUR * 3;
-          var fb = actx.createGain(); fb.gain.value = 0.32;
+          var fb = actx.createGain(); fb.gain.value = 0.36;
           var damp = actx.createBiquadFilter();
-          damp.type = 'lowpass'; damp.frequency.value = 1400;
-          var wet = actx.createGain(); wet.gain.value = 0.22;
+          damp.type = 'lowpass'; damp.frequency.value = 1700;
+          var wet = actx.createGain(); wet.gain.value = 0.26;
           delaySend.connect(delay);
           delay.connect(damp); damp.connect(fb); fb.connect(delay);
-          delay.connect(wet); wet.connect(master);
+          delay.connect(wet); wet.connect(swell);
         }
 
+        function noiseSource() {
+          var src = actx.createBufferSource();
+          src.buffer = noiseBuf;
+          src.loop = true;
+          return src;
+        }
+
+        // Oud-like pluck: double-string fundamental (slightly detuned pair),
+        // soft harmonics, and a faint pick transient on the attack.
         function pluck(freq, time, gainVal, decay) {
           var g = actx.createGain();
           var filter = actx.createBiquadFilter();
           filter.type = 'lowpass';
-          filter.frequency.setValueAtTime(Math.min(3200, freq * 6), time);
-          filter.frequency.exponentialRampToValueAtTime(Math.max(500, freq * 1.6), time + decay);
+          filter.frequency.setValueAtTime(Math.min(3800, freq * 7), time);
+          filter.frequency.exponentialRampToValueAtTime(Math.max(550, freq * 1.7), time + decay);
           g.gain.setValueAtTime(0, time);
-          g.gain.linearRampToValueAtTime(gainVal, time + 0.008);
+          g.gain.linearRampToValueAtTime(gainVal, time + 0.006);
           g.gain.exponentialRampToValueAtTime(0.0001, time + decay);
-          filter.connect(g); g.connect(master); g.connect(delaySend);
+          filter.connect(g); g.connect(swell); g.connect(delaySend);
 
-          // Fundamental + two soft harmonics ≈ plucked string
-          var partials = [[1, 1, 'triangle'], [2, 0.38, 'sine'], [3, 0.14, 'sine']];
+          var partials = [[1, 0.62, 'triangle', -4], [1, 0.62, 'triangle', 4],
+                          [2, 0.34, 'sine', 0], [3, 0.13, 'sine', 0]];
           partials.forEach(function (p) {
             var osc = actx.createOscillator();
             osc.type = p[2];
             osc.frequency.value = freq * p[0];
+            osc.detune.value = p[3];
             var og = actx.createGain(); og.gain.value = p[1];
             osc.connect(og); og.connect(filter);
             osc.start(time); osc.stop(time + decay + 0.1);
           });
+
+          // Pick attack: a whisper of filtered noise
+          var pick = noiseSource();
+          var pickFilter = actx.createBiquadFilter();
+          pickFilter.type = 'bandpass';
+          pickFilter.frequency.value = Math.min(4200, freq * 4);
+          pickFilter.Q.value = 1.1;
+          var pickGain = actx.createGain();
+          pickGain.gain.setValueAtTime(gainVal * 0.16, time);
+          pickGain.gain.exponentialRampToValueAtTime(0.0001, time + 0.035);
+          pick.connect(pickFilter); pickFilter.connect(pickGain); pickGain.connect(swell);
+          pick.start(time); pick.stop(time + 0.06);
         }
 
-        function padChord(freqs, time, dur) {
+        // High qanun sparkle: bright, glassy, with a shimmering detuned twin
+        function qanun(freq, time, gainVal) {
           var g = actx.createGain();
           g.gain.setValueAtTime(0, time);
-          g.gain.linearRampToValueAtTime(0.045, time + dur * 0.35);
-          g.gain.setValueAtTime(0.045, time + dur * 0.65);
-          g.gain.linearRampToValueAtTime(0, time + dur + 0.4);
+          g.gain.linearRampToValueAtTime(gainVal, time + 0.004);
+          g.gain.exponentialRampToValueAtTime(0.0001, time + 1.5);
+          g.connect(swell); g.connect(delaySend);
+          [[1, 1, -3], [1, 0.7, 5], [2, 0.42, 0], [3, 0.16, 0]].forEach(function (p) {
+            var osc = actx.createOscillator();
+            osc.type = 'sine';
+            osc.frequency.value = freq * p[0];
+            osc.detune.value = p[2];
+            var og = actx.createGain(); og.gain.value = p[1];
+            osc.connect(og); og.connect(g);
+            osc.start(time); osc.stop(time + 1.6);
+          });
+        }
+
+        // Sweeping string section: detuned sawtooth pairs through a lowpass
+        // that opens as the chord swells, with a slow attack and a long
+        // crossfade into the next chord.
+        function padChord(freqs, time, dur, intensity) {
+          var peak = 0.055 * intensity;
+          var g = actx.createGain();
+          g.gain.setValueAtTime(0, time);
+          g.gain.linearRampToValueAtTime(peak, time + dur * 0.38);
+          g.gain.setValueAtTime(peak, time + dur * 0.68);
+          g.gain.linearRampToValueAtTime(0, time + dur + 0.6);
           var filter = actx.createBiquadFilter();
-          filter.type = 'lowpass'; filter.frequency.value = 420;
-          filter.connect(g); g.connect(master);
+          filter.type = 'lowpass';
+          filter.Q.value = 0.7;
+          filter.frequency.setValueAtTime(480, time);
+          filter.frequency.linearRampToValueAtTime(620 + 620 * intensity, time + dur * 0.72);
+          filter.frequency.linearRampToValueAtTime(520, time + dur + 0.5);
+          filter.connect(g); g.connect(swell);
           freqs.forEach(function (f) {
-            [-4, 4].forEach(function (cents) {
+            [-7, 7].forEach(function (cents) {
               var osc = actx.createOscillator();
-              osc.type = 'triangle';
+              osc.type = 'sawtooth';
               osc.frequency.value = f;
               osc.detune.value = cents;
-              osc.connect(filter);
-              osc.start(time); osc.stop(time + dur + 0.5);
+              var og = actx.createGain(); og.gain.value = 0.55;
+              osc.connect(og); og.connect(filter);
+              osc.start(time); osc.stop(time + dur + 0.7);
             });
           });
         }
 
+        // Deep cinematic frame drum ("dum"): a low sine thump whose pitch
+        // falls as it lands, plus the breath of the skin itself.
+        function dum(time, vel) {
+          var osc = actx.createOscillator();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(112, time);
+          osc.frequency.exponentialRampToValueAtTime(46, time + 0.22);
+          var g = actx.createGain();
+          g.gain.setValueAtTime(0, time);
+          g.gain.linearRampToValueAtTime(0.44 * vel, time + 0.008);
+          g.gain.exponentialRampToValueAtTime(0.0001, time + 0.55);
+          osc.connect(g); g.connect(swell);
+          osc.start(time); osc.stop(time + 0.6);
+
+          var skin = noiseSource();
+          var skinFilter = actx.createBiquadFilter();
+          skinFilter.type = 'bandpass';
+          skinFilter.frequency.value = 820;
+          skinFilter.Q.value = 0.8;
+          var skinGain = actx.createGain();
+          skinGain.gain.setValueAtTime(0.11 * vel, time);
+          skinGain.gain.exponentialRampToValueAtTime(0.0001, time + 0.13);
+          skin.connect(skinFilter); skinFilter.connect(skinGain); skinGain.connect(swell);
+          skin.start(time); skin.stop(time + 0.16);
+        }
+
+        // Rim slap ("tak"): bright skin crack that drives the rhythm forward
+        function tak(time, vel) {
+          var src = noiseSource();
+          var filter = actx.createBiquadFilter();
+          filter.type = 'bandpass';
+          filter.frequency.value = 3200;
+          filter.Q.value = 1.2;
+          var g = actx.createGain();
+          g.gain.setValueAtTime(0.1 * vel, time);
+          g.gain.exponentialRampToValueAtTime(0.0001, time + 0.055);
+          src.connect(filter); filter.connect(g); g.connect(swell);
+          src.start(time); src.stop(time + 0.08);
+        }
+
+        // Riq shaker on the off-beats, barely-there sparkle of metal
+        function shaker(time, vel) {
+          var src = noiseSource();
+          var filter = actx.createBiquadFilter();
+          filter.type = 'highpass';
+          filter.frequency.value = 6200;
+          var g = actx.createGain();
+          g.gain.setValueAtTime(0.022 * vel, time);
+          g.gain.exponentialRampToValueAtTime(0.0001, time + 0.045);
+          src.connect(filter); filter.connect(g); g.connect(swell);
+          src.start(time); src.stop(time + 0.07);
+        }
+
+        // Soft cymbal wash that crowns the start of every other cycle
+        function wash(time, vel) {
+          var src = noiseSource();
+          var filter = actx.createBiquadFilter();
+          filter.type = 'highpass';
+          filter.frequency.value = 4800;
+          var g = actx.createGain();
+          g.gain.setValueAtTime(0, time);
+          g.gain.linearRampToValueAtTime(0.028 * vel, time + 0.25);
+          g.gain.exponentialRampToValueAtTime(0.0001, time + 2.2);
+          src.connect(filter); filter.connect(g); g.connect(swell);
+          src.start(time); src.stop(time + 2.3);
+        }
+
+        // Deep bass pulse under the drums, following the chord root
+        function bassPulse(freq, time, vel) {
+          var osc = actx.createOscillator();
+          osc.type = 'triangle';
+          osc.frequency.value = freq;
+          var sub = actx.createOscillator();
+          sub.type = 'sine';
+          sub.frequency.value = freq;
+          var filter = actx.createBiquadFilter();
+          filter.type = 'lowpass'; filter.frequency.value = 320;
+          var g = actx.createGain();
+          g.gain.setValueAtTime(0, time);
+          g.gain.linearRampToValueAtTime(0.15 * vel, time + 0.012);
+          g.gain.exponentialRampToValueAtTime(0.0001, time + 0.72);
+          osc.connect(filter); sub.connect(filter);
+          filter.connect(g); g.connect(swell);
+          osc.start(time); osc.stop(time + 0.8);
+          sub.start(time); sub.stop(time + 0.8);
+        }
+
         function scheduleStep(s, time) {
           var pos = s % STEPS_PER_BAR;
+          var barInCycle = bar % BARS_PER_CYCLE;
+          // The cycle breathes: each bar is grander than the last, peaking
+          // in bar four before resolving back to the tonic.
+          var intensity = [0.82, 0.95, 1.08, 1.22][barInCycle];
+
           if (pos === 0) {
-            padChord(CHORDS[bar % CHORDS.length], time, STEP_DUR * STEPS_PER_BAR);
-            pluck(CHORDS[bar % CHORDS.length][0] * 2, time, 0.1, 2.6); // soft bass
-            bar++;
+            if (barInCycle === 0) {
+              // Dynamic swell across the whole cycle: rise, climax, release
+              var cycleDur = STEP_DUR * STEPS_PER_BAR * BARS_PER_CYCLE;
+              swell.gain.cancelScheduledValues(time);
+              swell.gain.setValueAtTime(0.85, time);
+              swell.gain.linearRampToValueAtTime(1.16, time + cycleDur * 0.78);
+              swell.gain.linearRampToValueAtTime(0.85, time + cycleDur);
+              if (bar % (BARS_PER_CYCLE * 2) === 0) wash(time, 1);
+            }
+            padChord(CHORDS[barInCycle], time, STEP_DUR * STEPS_PER_BAR, intensity);
           }
-          if (pos === 8) {
-            pluck(CHORDS[(bar - 1) % CHORDS.length][1], time, 0.06, 2.2);
+
+          // --- Frame-drum heartbeat: deep dums with answering taks ---
+          if (pos === 0) dum(time, (barInCycle === 0 ? 1.25 : 1.05) * intensity);
+          if (pos === 3) dum(time, 0.42 * intensity); // heartbeat echo
+          if (pos === 6) dum(time, 0.8 * intensity);
+          if (pos === 8) dum(time, 1.0 * intensity);
+          if (pos === 11) dum(time, 0.42 * intensity);
+          if (pos === 14) dum(time, 0.72 * intensity); // pickup into next bar
+          if (pos === 4 || pos === 12) tak(time, 0.95 * intensity);
+          if (pos === 7 || pos === 10) tak(time, 0.4 * intensity);
+          if (pos === 15) tak(time, 0.55 * intensity);
+          // Climax fill: a crescendo roll of taks closing the cycle
+          if (barInCycle === 3 && pos >= 12) {
+            tak(time + STEP_DUR / 2, 0.35 + (pos - 11) * 0.18);
           }
-          // Melody: a slow random walk on the hijaz scale, with breathing rests.
-          // Notes land on beats and gentle off-beats only.
-          if (pos % 2 === 0 || Math.random() < 0.18) {
-            if (Math.random() < 0.72) {
-              var moves = [-2, -1, -1, 0, 1, 1, 2];
-              noteIdx += moves[Math.floor(Math.random() * moves.length)];
-              if (noteIdx < 1) noteIdx = 2;
-              if (noteIdx > SCALE.length - 2) noteIdx = SCALE.length - 3;
-              // Occasional ornament: a quick grace note before the main note
-              if (Math.random() < 0.16 && noteIdx > 0) {
-                pluck(scaleFreq(noteIdx - 1), time - 0.09, 0.05, 0.7);
-              }
-              var vel = 0.11 + Math.random() * 0.05;
-              pluck(scaleFreq(noteIdx), time, vel, 2.4);
+          // Shaker keeps the off-beats dancing
+          if (pos % 2 === 1) shaker(time, (pos % 4 === 3 ? 1 : 0.6) * intensity);
+
+          // --- Deep bass pulse on the chord root ---
+          if (pos === 0) bassPulse(BASS_ROOTS[barInCycle], time, 1.1 * intensity);
+          if (pos === 8) bassPulse(BASS_ROOTS[barInCycle], time, 0.95 * intensity);
+          if (pos === 14 && barInCycle >= 2) {
+            bassPulse(BASS_ROOTS[(barInCycle + 1) % BARS_PER_CYCLE] * 1.5, time, 0.6);
+          }
+
+          // --- Fast oud arpeggio, accented on the beats, echoing in the hall ---
+          var noteIdx = ARP[barInCycle][pos];
+          if (noteIdx >= 0) {
+            var accent = pos % 4 === 0 ? 1.25 : (pos % 2 === 0 ? 1 : 0.78);
+            var vel = 0.105 * accent * intensity;
+            pluck(scaleFreq(noteIdx), time, vel, 1.15);
+            // Octave doubling on the big beats for sheer grandeur
+            if (pos === 0 || pos === 8) {
+              pluck(scaleFreq(noteIdx) * 2, time, vel * 0.38, 1.4);
             }
           }
+
+          // --- Qanun sparkle: a lone high note, then a glittering run
+          //     into the climax of each cycle ---
+          if (pos === 10 && barInCycle % 2 === 1) {
+            qanun(scaleFreq(8 + barInCycle) * 2, time, 0.034 * intensity);
+          }
+          if (barInCycle === 3 && pos === 12) {
+            [7, 8, 9, 10, 11].forEach(function (idx, i) {
+              qanun(scaleFreq(idx) * 2, time + i * STEP_DUR / 2, 0.03 + i * 0.006);
+            });
+          }
+
+          if (pos === STEPS_PER_BAR - 1) bar++;
         }
 
         function scheduler() {
-          while (nextStepTime < actx.currentTime + 0.35) {
+          while (nextStepTime < actx.currentTime + 0.45) {
             scheduleStep(step, nextStepTime);
             nextStepTime += STEP_DUR;
             step++;
@@ -2144,15 +2350,19 @@
           var now = actx.currentTime;
           if (!playing) {
             actx.resume();
-            step = 0; bar = 0; noteIdx = 4;
+            step = 0; bar = 0;
             nextStepTime = now + 0.12;
+            swell.gain.cancelScheduledValues(now);
+            swell.gain.setValueAtTime(0.85, now);
             master.gain.cancelScheduledValues(now);
             master.gain.setValueAtTime(master.gain.value, now);
-            master.gain.linearRampToValueAtTime(0.85, now + 2.2); // fade in
+            master.gain.linearRampToValueAtTime(0.95, now + 1.8); // fade in, grander
             scheduler();
-            schedTimer = setInterval(scheduler, 120);
+            schedTimer = setInterval(scheduler, 100);
             setMusicUI(true);
           } else {
+            swell.gain.cancelScheduledValues(now);
+            swell.gain.setValueAtTime(swell.gain.value, now);
             master.gain.cancelScheduledValues(now);
             master.gain.setValueAtTime(master.gain.value, now);
             master.gain.linearRampToValueAtTime(0, now + 1.4); // fade out
